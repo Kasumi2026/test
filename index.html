@@ -1968,6 +1968,9 @@
                     <button type="button" onclick="testAppsScriptConnection()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition shrink-0">
                       🧪 測試雙向連線
                     </button>
+                    <button type="button" onclick="forceFlushPendingSyncNow()" class="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition shrink-0">
+                      ⚡ 強制回傳待同步佇列
+                    </button>
                   </div>
                 </div>
 
@@ -3065,6 +3068,7 @@
       filteredRecords: [],
       syncing: false,
       lastSyncText: '',
+      pendingSyncQueue: [],
       lastQueriedStudentId: null,
       lastQueriedStudentIds: [],
       lastQueriedSchoolCode: '',
@@ -3448,11 +3452,69 @@
     let autoSyncCountdown = 30;
     let autoSyncTimerId = null;
 
+    const PENDING_QUEUE_STORAGE_KEY = 'ntnu_usr_pending_sync_queue_v1';
+
+    function loadPendingSyncQueue() {
+      try {
+        const raw = localStorage.getItem(PENDING_QUEUE_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(parsed)) {
+          appState.pendingSyncQueue = parsed;
+        }
+      } catch (e) {
+        appState.pendingSyncQueue = [];
+      }
+    }
+
+    function savePendingSyncQueue() {
+      try {
+        localStorage.setItem(PENDING_QUEUE_STORAGE_KEY, JSON.stringify(appState.pendingSyncQueue));
+      } catch (e) {}
+    }
+
+    function enqueuePendingSync(payload) {
+      if (!payload || payload.action === 'ping') return;
+      const key = `${payload.action}_${payload.rowNumber || ''}_${payload.day || ''}`;
+      appState.pendingSyncQueue = appState.pendingSyncQueue.filter(item => item._queueKey !== key);
+      appState.pendingSyncQueue.push(Object.assign({}, payload, {
+        _queueKey: key,
+        _queuedAt: new Date().toISOString()
+      }));
+      savePendingSyncQueue();
+    }
+
+    async function flushPendingSyncQueue() {
+      if (!appState.pendingSyncQueue.length) return { flushed: 0, remaining: 0 };
+      const queueCopy = [...appState.pendingSyncQueue];
+      const failedItems = [];
+      let flushed = 0;
+
+      for (const item of queueCopy) {
+        const cleanPayload = Object.assign({}, item);
+        delete cleanPayload._queueKey;
+        delete cleanPayload._queuedAt;
+        const res = await sendUpdateToAppsScript(cleanPayload, true);
+        if (res && res.ok) {
+          flushed++;
+        } else {
+          failedItems.push(item);
+        }
+      }
+
+      appState.pendingSyncQueue = failedItems;
+      savePendingSyncQueue();
+      return { flushed, remaining: failedItems.length };
+    }
+
     function updateSyncBadge(text, state = 'ok') {
       const badge = document.getElementById('sync-status-badge');
       if (!badge) return;
       const dotColor = state === 'ok' ? 'bg-emerald-400' : state === 'warn' ? 'bg-amber-400 animate-pulse' : 'bg-rose-400';
-      badge.innerHTML = `<span class="w-2 h-2 rounded-full ${dotColor}"></span><span>${escapeHtml(text)}</span>`;
+      const pendingCount = appState.pendingSyncQueue ? appState.pendingSyncQueue.length : 0;
+      const pendingHtml = pendingCount > 0
+        ? `<span class="ml-1 px-1.5 py-0.5 rounded-full bg-amber-500/30 text-amber-200 text-[10px] font-bold">待回傳 ${pendingCount} 筆</span>`
+        : '';
+      badge.innerHTML = `<span class="w-2 h-2 rounded-full ${dotColor}"></span><span>${escapeHtml(text)}</span>${pendingHtml}`;
     }
 
     function startAutoSyncTimer() {
@@ -3638,10 +3700,27 @@
       if (appState.syncing) return;
       appState.syncing = true;
       const headerText = document.getElementById('header-sync-text');
-      if (headerText) headerText.textContent = '更新中...';
-      if (!silent) updateSyncBadge('正在同步 Google Sheet...', 'warn');
+      if (headerText) headerText.textContent = '雙向同步中...';
+      if (!silent) updateSyncBadge('正在雙向同步 Google Sheet...', 'warn');
 
       try {
+        // 1. 優先將待回傳佇列中的異動強制寫回 Google 試算表，確保 30 秒更新不漏掉任何資料
+        if (appState.pendingSyncQueue.length > 0) {
+          const flushRes = await flushPendingSyncQueue();
+          if (flushRes.flushed > 0 && !silent) {
+            showToast(`☁️ 已補傳 ${flushRes.flushed} 筆異動資料至 Google 試算表`, 'success');
+          }
+          if (flushRes.remaining > 0) {
+            // 尚有未成功寫回的資料時，先保留本機狀態避免被試算表舊資料覆蓋
+            updateSyncBadge(`尚有 ${flushRes.remaining} 筆待回傳試算表`, 'warn');
+            if (!silent) {
+              showToast(`⚠️ 有 ${flushRes.remaining} 筆資料尚未回傳至 Google 試算表，將於下次 30 秒更新自動重試`, 'warning');
+            }
+            return;
+          }
+        }
+
+        // 2. 確認無待回傳異動後，再從 Google 試算表讀取最新資料
         const csvUrl = `https://docs.google.com/spreadsheets/d/${GOOGLE_SHEET_ID}/export?format=csv&gid=${GOOGLE_SHEET_GID}&_ts=${Date.now()}`;
         const res = await fetch(csvUrl, { cache: 'no-store' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -3656,8 +3735,8 @@
           applyCustomRosterMappingToRecords();
           const nowStr = getCurrentTimeHHMM();
           appState.lastSyncText = nowStr;
-          updateSyncBadge(`已連線 Google Sheet（${mapped.length} 筆｜${nowStr}）`, 'ok');
-          if (!silent) showToast(`✅ 已成功同步 ${mapped.length} 筆最新資料！`, 'success');
+          updateSyncBadge(`已雙向同步 Google Sheet（${mapped.length} 筆｜${nowStr}）`, 'ok');
+          if (!silent) showToast(`✅ 已成功雙向同步 ${mapped.length} 筆最新資料！`, 'success');
           syncAllUIViews();
         } else {
           updateSyncBadge('試算表目前無有效資料列', 'warn');
@@ -3671,9 +3750,13 @@
       }
     }
 
-    async function sendUpdateToAppsScript(payload) {
+    async function sendUpdateToAppsScript(payload, skipQueue = false) {
       const url = String(appState.appsScriptUrl || DEFAULT_APPS_SCRIPT_URL).trim();
       if (!url) {
+        if (!skipQueue) {
+          enqueuePendingSync(payload);
+          updateSyncBadge('尚未設定 Apps Script 網址', 'warn');
+        }
         return { ok: false, message: '尚未設定 Apps Script 網址' };
       }
       const bodyPayload = Object.assign({
@@ -3708,8 +3791,16 @@
           });
           return { ok: true, mode: 'no-cors' };
         } catch (err2) {
+          if (!skipQueue) {
+            enqueuePendingSync(payload);
+            updateSyncBadge('回傳失敗，已排入 30 秒重試佇列', 'warn');
+          }
           return { ok: false, error: err2.message };
         }
+      }
+      if (!skipQueue) {
+        enqueuePendingSync(payload);
+        updateSyncBadge('回傳失敗，已排入 30 秒重試佇列', 'warn');
       }
       return { ok: false, message: '寫回失敗' };
     }
@@ -5201,6 +5292,21 @@
       const res = await sendUpdateToAppsScript({ action: 'ping' });
       showToast(res.ok ? '✅ Apps Script 雙向連線正常！' : '⚠️ 連線異常，請確認部署權限為「所有人」', res.ok ? 'success' : 'warning');
     };
+    window.forceFlushPendingSyncNow = async function () {
+      if (!appState.pendingSyncQueue || appState.pendingSyncQueue.length === 0) {
+        showToast('✅ 目前沒有待回傳的異動資料，所有資料皆已嘗試寫回試算表', 'info');
+        return;
+      }
+      updateSyncBadge(`正在強制回傳 ${appState.pendingSyncQueue.length} 筆資料...`, 'warn');
+      const res = await flushPendingSyncQueue();
+      if (res.remaining === 0) {
+        updateSyncBadge(`已強制回傳 ${res.flushed} 筆至 Google Sheet`, 'ok');
+        showToast(`✅ 已成功強制回傳 ${res.flushed} 筆異動資料至 Google 試算表！`, 'success');
+      } else {
+        updateSyncBadge(`尚有 ${res.remaining} 筆待回傳試算表`, 'warn');
+        showToast(`⚠️ 已回傳 ${res.flushed} 筆，仍有 ${res.remaining} 筆失敗，請確認 Apps Script 網址與部署權限`, 'warning');
+      }
+    };
     window.saveGoogleSheetSourceConfig = function () {
       const src = String(document.getElementById('google-sheet-source-input')?.value || '').trim();
       const gid = String(document.getElementById('google-sheet-gid-input')?.value || '').trim();
@@ -5412,6 +5518,7 @@ function jsonResponse(obj) {
 
     // 初始化
     document.addEventListener('DOMContentLoaded', () => {
+      loadPendingSyncQueue();
       const urlInp = document.getElementById('apps-script-url-input');
       if (urlInp) urlInp.value = DEFAULT_APPS_SCRIPT_URL;
 
