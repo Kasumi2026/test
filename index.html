@@ -4566,6 +4566,514 @@
     };
 
     // =========================================================================
+    // 13.5 補齊各專區密碼驗證、解鎖、切換與畫面渲染函式（修正送出表單跳回首頁）
+    // =========================================================================
+    function applyCustomRosterMappingToRecords(records) {
+      const entries = appState.customRosterMap?.entries || [];
+      if (!entries.length) return records;
+      return records.map(rec => {
+        const hit = entries.find(it =>
+          it.studentName === rec.studentName &&
+          (!it.schoolName || !rec.schoolName || it.schoolName.includes(rec.schoolName) || rec.schoolName.includes(it.schoolName))
+        );
+        if (hit) {
+          if (hit.studentNo) rec.customStudentNo = hit.studentNo;
+          if (hit.groupName) rec.groupName = hit.groupName;
+        }
+        return rec;
+      });
+    }
+
+    function populateSchoolDropdowns() {
+      const schools = [...new Set(appState.records.map(r => r.schoolName).filter(Boolean))].sort();
+      ['ci-school', 'dash-filter-school', 'meal-filter-school', 'sheet-filter-school'].forEach(id => {
+        const sel = document.getElementById(id);
+        if (!sel) return;
+        const prev = sel.value;
+        const firstOpt = id === 'ci-school' ? '<option value="">請選擇就讀學校...</option>' : '<option value="ALL">全部就讀學校</option>';
+        sel.innerHTML = firstOpt + schools.map(sc => `<option value="${escapeHtml(sc)}">${escapeHtml(sc)}</option>`).join('');
+        if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+      });
+    }
+
+    window.switchLookupMode = function (mode) {
+      appState.lookupMode = mode;
+      const isStudent = mode === 'student';
+      document.getElementById('view-student-lookup')?.classList.toggle('hidden', !isStudent);
+      document.getElementById('view-school-lookup')?.classList.toggle('hidden', isStudent);
+      const bS = document.getElementById('btn-mode-student');
+      const bSc = document.getElementById('btn-mode-school');
+      if (bS) bS.className = isStudent ? 'px-5 py-2.5 rounded-xl text-sm font-semibold bg-blue-600 text-white shadow-sm transition' : 'px-5 py-2.5 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-100 transition';
+      if (bSc) bSc.className = !isStudent ? 'px-5 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white shadow-sm transition' : 'px-5 py-2.5 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-100 transition';
+    };
+
+    window.switchActiveDay = function (day) {
+      appState.activeDay = day;
+      const isD1 = day === 'd1';
+      const label = isD1 ? '12/25（五）第一天營隊' : '12/26（六）第二天營隊';
+      const l1 = document.getElementById('active-day-label');
+      const l2 = document.getElementById('meals-day-label');
+      if (l1) l1.textContent = label;
+      if (l2) l2.textContent = label;
+      ['day-btn', 'meal-day-btn'].forEach(prefix => {
+        const b1 = document.getElementById(`${prefix}-d1`);
+        const b2 = document.getElementById(`${prefix}-d2`);
+        if (b1) b1.className = isD1 ? 'px-4 py-2 rounded-lg text-xs font-bold bg-blue-600 text-white shadow-sm transition' : 'px-4 py-2 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900 transition';
+        if (b2) b2.className = !isD1 ? 'px-4 py-2 rounded-lg text-xs font-bold bg-blue-600 text-white shadow-sm transition' : 'px-4 py-2 rounded-lg text-xs font-bold text-slate-600 hover:text-slate-900 transition';
+      });
+      refreshAllActiveViews();
+    };
+
+    window.openSheetSettingsShortcut = function () {
+      switchMainTab('admin');
+      appState.openDrawerAfterUnlock = true;
+      if (appState.adminUnlocked && appState.sheetUnlocked) {
+        switchAdminSubTab('sheet');
+        document.getElementById('apps-script-drawer')?.classList.remove('hidden');
+      } else {
+        showToast('請先解鎖「工作人員後台」與「資料總覽」以檢視連線設定', 'info');
+      }
+    };
+
+    window.resetTeacherPageState = function () {
+      document.getElementById('teacher-lock-screen')?.classList.toggle('hidden', appState.teacherUnlocked);
+      document.getElementById('teacher-unlocked-content')?.classList.toggle('hidden', !appState.teacherUnlocked);
+    };
+
+    window.unlockTeacherZone = function (e) {
+      if (e) e.preventDefault();
+      const inp = document.getElementById('teacher-pwd-input');
+      const err = document.getElementById('teacher-pwd-error');
+      const pwd = normalizePasswordInput(inp ? inp.value : '');
+      const role = TEACHER_GROUP_PASSWORDS[pwd];
+      if (!role) {
+        err?.classList.remove('hidden');
+        showToast('❌ 密碼錯誤，請確認後重試', 'error');
+        return;
+      }
+      err?.classList.add('hidden');
+      if (inp) inp.value = '';
+      appState.teacherUnlocked = true;
+      appState.teacherRole = role;
+      appState.teacherGroup = role === 'MOBILE' ? 'A' : role;
+      resetTeacherPageState();
+      renderTeacherZone();
+      showToast(role === 'MOBILE' ? '✅ 已進入機動組專區' : `✅ 已進入 ${role}組 帶班老師專區`, 'success');
+    };
+
+    window.lockTeacherZone = function () {
+      appState.teacherUnlocked = false;
+      appState.teacherRole = '';
+      appState.teacherGroup = '';
+      resetTeacherPageState();
+      showToast('🔒 已鎖定帶班老師專區', 'info');
+    };
+
+    window.switchTeacherSideTab = function (tab) {
+      appState.teacherSideTab = tab;
+      ['schedule', 'checkinmeal', 'roster', 'upload'].forEach(t => {
+        document.getElementById(`teacher-view-${t}`)?.classList.toggle('hidden', t !== tab);
+        const btn = document.getElementById(`teacher-nav-${t}`);
+        if (btn) {
+          btn.className = t === tab
+            ? 'w-full px-3.5 py-3 rounded-xl text-xs sm:text-sm font-bold transition flex items-center justify-center lg:justify-start gap-2.5 bg-purple-600 text-white shadow-sm'
+            : 'w-full px-3.5 py-3 rounded-xl text-xs sm:text-sm font-bold transition flex items-center justify-center lg:justify-start gap-2.5 bg-white text-slate-700 hover:bg-purple-50 border border-slate-200';
+        }
+      });
+      renderTeacherZone();
+    };
+
+    window.onTeacherSelectionChange = function () {
+      const daySel = document.getElementById('teacher-day-select');
+      const slotSel = document.getElementById('teacher-slot-select');
+      const mGrpSel = document.getElementById('teacher-mobile-group-select');
+      if (daySel) appState.teacherDay = daySel.value;
+      if (slotSel) appState.teacherSlot = slotSel.value;
+      if (appState.teacherRole === 'MOBILE' && mGrpSel) appState.teacherGroup = mGrpSel.value;
+      renderTeacherZone();
+    };
+
+    window.selectTeacherSlot = function (slot) {
+      appState.teacherSlot = slot;
+      const slotSel = document.getElementById('teacher-slot-select');
+      if (slotSel) slotSel.value = slot;
+      renderTeacherZone();
+    };
+
+    function renderTeacherZone() {
+      if (!appState.teacherUnlocked) return;
+      const grp = appState.teacherGroup || 'A';
+      const isMobile = appState.teacherRole === 'MOBILE';
+      const badge = document.getElementById('teacher-badge-group');
+      const heading = document.getElementById('teacher-main-heading');
+      const sideTitle = document.getElementById('teacher-sidebar-group-title');
+      const mWrap = document.getElementById('teacher-mobile-group-wrap');
+      if (badge) badge.textContent = isMobile ? `機動組（檢視 ${grp}組）` : `${grp}組`;
+      if (heading) heading.textContent = isMobile ? `帶班老師專區（機動組／${grp}組）` : `帶班老師專區（${grp}組）`;
+      if (sideTitle) sideTitle.textContent = isMobile ? '機動組 專屬面板' : `${grp}組 專屬面板`;
+      if (mWrap) mWrap.classList.toggle('hidden', !isMobile);
+
+      const schedTitle = document.getElementById('teacher-schedule-title');
+      const schedBody = document.getElementById('teacher-schedule-body');
+      const schedDl = document.getElementById('teacher-schedule-download');
+      if (schedTitle) schedTitle.textContent = `${grp}組 專屬營隊課表`;
+      if (schedBody) {
+        const imgUrl = getGroupScheduleImageUrl(grp);
+        schedBody.innerHTML = `<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(grp)}組課表" class="w-full h-auto max-w-full rounded-xl shadow-sm" />`;
+      }
+      if (schedDl) schedDl.classList.remove('hidden');
+
+      const uploadGrid = document.getElementById('teacher-upload-buttons-grid');
+      if (uploadGrid) {
+        if (isMobile) {
+          uploadGrid.innerHTML = MOBILE_TEAM_UPLOAD_FOLDERS.map(f => `
+            <a href="${escapeHtml(f.url)}" target="_blank" rel="noopener noreferrer" class="p-4 rounded-2xl border-2 transition ${f.colorClass} flex items-center gap-3">
+              <span class="text-2xl">${f.icon}</span>
+              <div>
+                <div class="text-sm font-extrabold text-slate-900">${escapeHtml(f.label)}</div>
+                <div class="text-xs text-slate-500 mt-0.5">${escapeHtml(f.sub)}</div>
+              </div>
+            </a>
+          `).join('');
+        } else {
+          const folders = TEACHER_UPLOAD_FOLDERS[grp] || {};
+          const items = [
+            { key: 'd1_am', label: '12/25（五）上午時段', url: folders.d1_am },
+            { key: 'd1_pm', label: '12/25（五）下午時段', url: folders.d1_pm },
+            { key: 'd2_am', label: '12/26（六）上午時段', url: folders.d2_am },
+            { key: 'd2_pm', label: '12/26（六）下午時段', url: folders.d2_pm }
+          ];
+          uploadGrid.innerHTML = items.map(it => `
+            <a href="${escapeHtml(it.url || '#')}" target="_blank" rel="noopener noreferrer" class="p-4 rounded-2xl border-2 border-sky-200 hover:border-sky-400 bg-white hover:bg-sky-50 transition flex items-center justify-between gap-3">
+              <div>
+                <div class="text-sm font-extrabold text-slate-900">${escapeHtml(grp)}組・${escapeHtml(it.label)}</div>
+                <div class="text-xs text-slate-500 mt-0.5">開啟 Google 雲端硬碟資料夾</div>
+              </div>
+              <span class="text-sky-600 font-bold text-lg">↗</span>
+            </a>
+          `).join('');
+        }
+      }
+    }
+
+    window.resetAdminPageState = function (preserveUnlocked = false) {
+      if (!preserveUnlocked) {
+        appState.adminUnlocked = false;
+        appState.scheduleUnlocked = false;
+        appState.sheetUnlocked = false;
+      }
+      document.getElementById('admin-lock-screen')?.classList.toggle('hidden', appState.adminUnlocked);
+      document.getElementById('admin-unlocked-content')?.classList.toggle('hidden', !appState.adminUnlocked);
+      document.getElementById('schedule-lock-screen')?.classList.toggle('hidden', appState.scheduleUnlocked);
+      document.getElementById('schedule-unlocked-content')?.classList.toggle('hidden', !appState.scheduleUnlocked);
+      document.getElementById('sheet-lock-screen')?.classList.toggle('hidden', appState.sheetUnlocked);
+      document.getElementById('sheet-unlocked-content')?.classList.toggle('hidden', !appState.sheetUnlocked);
+    };
+
+    window.unlockAdminPanel = function (e) {
+      if (e) e.preventDefault();
+      const inp = document.getElementById('admin-pwd-input');
+      const err = document.getElementById('admin-pwd-error');
+      const pwd = normalizePasswordInput(inp ? inp.value : '');
+      if (pwd !== STAFF_PASSWORD && pwd !== MANAGER_PASSWORD) {
+        err?.classList.remove('hidden');
+        showToast('❌ 密碼錯誤，請重新輸入', 'error');
+        return;
+      }
+      err?.classList.add('hidden');
+      if (inp) inp.value = '';
+      appState.adminUnlocked = true;
+      resetAdminPageState(true);
+      switchAdminSubTab(appState.adminSubTab || 'roster');
+      refreshAllActiveViews();
+      showToast('✅ 已解鎖進入工作人員後台', 'success');
+    };
+
+    window.lockAdminPanel = function () {
+      resetAdminPageState(false);
+      showToast('🔒 已鎖定工作人員後台', 'info');
+    };
+
+    window.unlockScheduleSetup = function (e) {
+      if (e) e.preventDefault();
+      const inp = document.getElementById('schedule-pwd-input');
+      const err = document.getElementById('schedule-pwd-error');
+      const pwd = normalizePasswordInput(inp ? inp.value : '');
+      if (pwd !== MANAGER_PASSWORD) {
+        err?.classList.remove('hidden');
+        showToast('❌ 密碼錯誤，請輸入管理員密碼', 'error');
+        return;
+      }
+      err?.classList.add('hidden');
+      if (inp) inp.value = '';
+      appState.scheduleUnlocked = true;
+      resetAdminPageState(true);
+      renderScheduleGroupsGrid();
+      showToast('✅ 已解鎖分組設置專區', 'success');
+    };
+
+    window.lockScheduleSetup = function () {
+      appState.scheduleUnlocked = false;
+      resetAdminPageState(true);
+      showToast('🔒 已鎖定分組設置專區', 'info');
+    };
+
+    window.unlockSheetOverview = function (e) {
+      if (e) e.preventDefault();
+      const inp = document.getElementById('sheet-pwd-input');
+      const err = document.getElementById('sheet-pwd-error');
+      const pwd = normalizePasswordInput(inp ? inp.value : '');
+      if (pwd !== MANAGER_PASSWORD) {
+        err?.classList.remove('hidden');
+        showToast('❌ 第二道密碼錯誤，請重新輸入', 'error');
+        return;
+      }
+      err?.classList.add('hidden');
+      if (inp) inp.value = '';
+      appState.sheetUnlocked = true;
+      resetAdminPageState(true);
+      renderSheetTable();
+      if (appState.openDrawerAfterUnlock) {
+        appState.openDrawerAfterUnlock = false;
+        document.getElementById('apps-script-drawer')?.classList.remove('hidden');
+      }
+      showToast('✅ 已解鎖 Google Sheet 資料總覽', 'success');
+    };
+
+    window.lockSheetOverview = function () {
+      appState.sheetUnlocked = false;
+      resetAdminPageState(true);
+      showToast('🔒 已鎖定 Google Sheet 資料總覽', 'info');
+    };
+
+    window.switchAdminSubTab = function (sub) {
+      appState.adminSubTab = sub;
+      ['roster', 'meals', 'schedule', 'sheet'].forEach(t => {
+        document.getElementById(`admin-view-${t}`)?.classList.toggle('hidden', t !== sub);
+        const btn = document.getElementById(`btn-admin-${t}`);
+        if (btn) {
+          btn.className = t === sub
+            ? 'px-5 py-2.5 rounded-xl text-sm font-semibold bg-slate-900 text-white shadow-sm transition flex items-center gap-1.5'
+            : 'px-5 py-2.5 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-100 transition flex items-center gap-1.5';
+        }
+      });
+      refreshAllActiveViews();
+    };
+
+    function renderStaffDashboard() {
+      const isD1 = appState.activeDay === 'd1';
+      const admitted = getSortedAdmittedRecords(appState.records).filter(r => r.regStatus === '成功');
+      const checkedInCount = admitted.filter(r => (isD1 ? r.d1CheckedIn : r.d2CheckedIn)).length;
+      const unarrivedCount = admitted.length - checkedInCount;
+      const rate = admitted.length ? Math.round((checkedInCount / admitted.length) * 100) : 0;
+
+      const elExp = document.getElementById('kpi-expected');
+      const elCi = document.getElementById('kpi-checked-in');
+      const elUn = document.getElementById('kpi-unarrived');
+      const elRt = document.getElementById('kpi-rate-text');
+      const elBar = document.getElementById('kpi-rate-bar');
+      if (elExp) elExp.textContent = String(admitted.length);
+      if (elCi) elCi.textContent = String(checkedInCount);
+      if (elUn) elUn.textContent = String(unarrivedCount);
+      if (elRt) elRt.textContent = `${rate}%`;
+      if (elBar) elBar.style.width = `${rate}%`;
+
+      const scFilter = document.getElementById('dash-filter-school')?.value || 'ALL';
+      const stFilter = document.getElementById('dash-filter-status')?.value || 'ALL';
+      const grpFilter = document.getElementById('dash-filter-group')?.value || 'ALL';
+      const q = (document.getElementById('dash-search-input')?.value || '').trim().toLowerCase();
+
+      const filtered = admitted.filter(r => {
+        if (scFilter !== 'ALL' && r.schoolName !== scFilter) return false;
+        const arr = isD1 ? r.d1CheckedIn : r.d2CheckedIn;
+        if (stFilter === 'ARRIVED' && !arr) return false;
+        if (stFilter === 'UNARRIVED' && arr) return false;
+        if (grpFilter === 'UNASSIGNED' && r.groupName) return false;
+        if (grpFilter !== 'ALL' && grpFilter !== 'UNASSIGNED' && r.groupName !== grpFilter) return false;
+        if (q && !(`${r.studentName}${r.schoolName}${r.gradeLevel}${r.classDisplay}`).toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const tbody = document.getElementById('staff-roster-tbody');
+      if (!tbody) return;
+      tbody.innerHTML = filtered.length === 0
+        ? '<tr><td colspan="9" class="px-4 py-8 text-center text-slate-400">目前無符合條件的學員資料</td></tr>'
+        : filtered.map((r, i) => {
+          const arr = isD1 ? r.d1CheckedIn : r.d2CheckedIn;
+          const timeStr = isD1 ? r.d1CheckinTime : r.d2CheckinTime;
+          const no = r.customStudentNo || `${r.groupName || 'U'}-${String(i + 1).padStart(2, '0')}`;
+          return `
+            <tr class="hover:bg-slate-50">
+              <td class="px-4 py-3 font-mono text-xs font-bold text-slate-700">${escapeHtml(no)}</td>
+              <td class="px-4 py-3 font-bold text-purple-700">${r.groupName ? `${escapeHtml(r.groupName)}組` : '—'}</td>
+              <td class="px-4 py-3 text-slate-700">${escapeHtml(r.schoolName)}</td>
+              <td class="px-4 py-3 text-xs text-slate-600">${escapeHtml(r.gradeLevel)} ${escapeHtml(r.classDisplay)}</td>
+              <td class="px-4 py-3 font-bold text-slate-900">${escapeHtml(r.studentName)}</td>
+              <td class="px-4 py-3 text-xs font-bold ${r.meal === '素' ? 'text-emerald-700' : 'text-orange-700'}">${r.meal === '素' ? '🥬 素' : '🍗 葷'}</td>
+              <td class="px-4 py-3 text-xs font-bold ${arr ? 'text-emerald-700' : 'text-amber-700'}">${arr ? `✅ 已報到 ${escapeHtml(timeStr)}` : '⏳ 尚未報到'}</td>
+              <td class="px-4 py-3 text-center text-xs text-slate-400">—</td>
+              <td class="px-4 py-3 text-right">
+                <button type="button" onclick="toggleStaffCheckin('${r.id}')" class="px-3 py-1.5 rounded-xl text-xs font-bold transition ${arr ? 'bg-slate-100 hover:bg-slate-200 text-slate-700' : 'bg-emerald-600 hover:bg-emerald-700 text-white'}">
+                  ${arr ? '取消報到' : '✅ 現場報到'}
+                </button>
+              </td>
+            </tr>
+          `;
+        }).join('');
+    }
+
+    function renderMealsPanel() {
+      const isD1 = appState.activeDay === 'd1';
+      const admitted = getSortedAdmittedRecords(appState.records).filter(r => r.regStatus === '成功');
+      const meatAll = admitted.filter(r => r.meal !== '素');
+      const vegAll = admitted.filter(r => r.meal === '素');
+      const meatArr = meatAll.filter(r => (isD1 ? r.d1CheckedIn : r.d2CheckedIn));
+      const vegArr = vegAll.filter(r => (isD1 ? r.d1CheckedIn : r.d2CheckedIn));
+      const meatPick = meatArr.filter(r => (isD1 ? r.d1MealPicked : r.d2MealPicked));
+      const vegPick = vegArr.filter(r => (isD1 ? r.d1MealPicked : r.d2MealPicked));
+
+      const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = String(v); };
+      setTxt('meal-meat-total-note', `全體錄取預訂：${meatAll.length} 份`);
+      setTxt('meal-meat-picked', meatPick.length);
+      setTxt('meal-meat-arrived', meatArr.length);
+      setTxt('meal-meat-unpicked-badge', `未領 ${meatArr.length - meatPick.length} 份・檢視名單 ↗`);
+      setTxt('meal-veg-total-note', `全體錄取預訂：${vegAll.length} 份`);
+      setTxt('meal-veg-picked', vegPick.length);
+      setTxt('meal-veg-arrived', vegArr.length);
+      setTxt('meal-veg-unpicked-badge', `未領 ${vegArr.length - vegPick.length} 份・檢視名單 ↗`);
+
+      const totalArr = meatArr.length + vegArr.length;
+      const totalPick = meatPick.length + vegPick.length;
+      setTxt('meal-all-picked', totalPick);
+      setTxt('meal-all-arrived', totalArr);
+      setTxt('meal-overall-pct', `${totalArr ? Math.round((totalPick / totalArr) * 100) : 0}%`);
+
+      const scFilter = document.getElementById('meal-filter-school')?.value || 'ALL';
+      const tpFilter = document.getElementById('meal-filter-type')?.value || 'ALL';
+      const stFilter = document.getElementById('meal-filter-status')?.value || 'ALL';
+      const q = (document.getElementById('meal-search-input')?.value || '').trim().toLowerCase();
+
+      const list = admitted.filter(r => {
+        if (!(isD1 ? r.d1CheckedIn : r.d2CheckedIn)) return false;
+        if (scFilter !== 'ALL' && r.schoolName !== scFilter) return false;
+        if (tpFilter !== 'ALL' && r.meal !== tpFilter) return false;
+        const picked = isD1 ? r.d1MealPicked : r.d2MealPicked;
+        if (stFilter === 'PICKED' && !picked) return false;
+        if (stFilter === 'UNPICKED' && picked) return false;
+        if (q && !(`${r.studentName}${r.schoolName}${r.classDisplay}`).toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const grid = document.getElementById('meal-cards-grid');
+      if (!grid) return;
+      grid.innerHTML = list.length === 0
+        ? '<div class="col-span-full py-8 text-center text-sm text-slate-400">目前無符合條件的已報到領餐資料</div>'
+        : list.map(r => {
+          const picked = isD1 ? r.d1MealPicked : r.d2MealPicked;
+          return `
+            <div class="p-4 rounded-2xl border ${picked ? 'border-emerald-200 bg-emerald-50/50' : 'border-slate-200 bg-white'} flex items-center justify-between gap-3">
+              <div>
+                <div class="text-sm font-extrabold text-slate-900">${escapeHtml(r.studentName)} <span class="text-xs font-bold ${r.meal === '素' ? 'text-emerald-700' : 'text-orange-700'}">(${r.meal === '素' ? '素' : '葷'})</span></div>
+                <div class="text-xs text-slate-500 mt-0.5">${escapeHtml(r.schoolName)} ${escapeHtml(r.gradeLevel)}</div>
+              </div>
+              <button type="button" onclick="toggleMealPickup('${r.id}')" class="px-3 py-2 rounded-xl text-xs font-bold transition ${picked ? 'bg-slate-200 text-slate-700 hover:bg-slate-300' : 'bg-amber-500 hover:bg-amber-600 text-white'}">
+                ${picked ? '已領餐' : '🍱 核銷'}
+              </button>
+            </div>
+          `;
+        }).join('');
+    }
+
+    function renderSheetTable() {
+      if (!appState.sheetUnlocked) return;
+      const all = appState.records;
+      const ok = all.filter(r => r.regStatus === '成功');
+      const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = String(v); };
+      setTxt('sheet-stat-total', all.length);
+      setTxt('sheet-stat-ok', ok.length);
+      setTxt('sheet-stat-pending', all.filter(r => r.regStatus === '審核中').length);
+      setTxt('sheet-stat-fail', all.filter(r => r.regStatus === '失敗').length);
+      setTxt('sheet-stat-cancelled', all.filter(r => /取消/.test(r.regStatus)).length);
+
+      const d1Ci = ok.filter(r => r.d1CheckedIn).length;
+      const d1Meal = ok.filter(r => r.d1MealPicked);
+      const d2Ci = ok.filter(r => r.d2CheckedIn).length;
+      const d2Meal = ok.filter(r => r.d2MealPicked);
+      setTxt('sheet-d1-ci', d1Ci);
+      setTxt('sheet-d1-exp', ok.length);
+      setTxt('sheet-d1-rate', `報到率 ${ok.length ? Math.round((d1Ci / ok.length) * 100) : 0}%`);
+      setTxt('sheet-d1-meal', d1Meal.length);
+      setTxt('sheet-d1-meal-detail', `(葷${d1Meal.filter(r => r.meal !== '素').length}/素${d1Meal.filter(r => r.meal === '素').length})`);
+      setTxt('sheet-d2-ci', d2Ci);
+      setTxt('sheet-d2-exp', ok.length);
+      setTxt('sheet-d2-rate', `報到率 ${ok.length ? Math.round((d2Ci / ok.length) * 100) : 0}%`);
+      setTxt('sheet-d2-meal', d2Meal.length);
+      setTxt('sheet-d2-meal-detail', `(葷${d2Meal.filter(r => r.meal !== '素').length}/素${d2Meal.filter(r => r.meal === '素').length})`);
+
+      const regF = document.getElementById('sheet-filter-reg')?.value || 'ALL';
+      const scF = document.getElementById('sheet-filter-school')?.value || 'ALL';
+      const q = (document.getElementById('sheet-search-input')?.value || '').trim().toLowerCase();
+      const filtered = all.filter(r => {
+        if (regF !== 'ALL' && r.regStatus !== regF) return false;
+        if (scF !== 'ALL' && r.schoolName !== scF) return false;
+        if (q && !(`${r.studentName}${r.schoolName}${r.classDisplay}${r.phone}`).toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const tbody = document.getElementById('sheet-overview-tbody');
+      if (!tbody) return;
+      tbody.innerHTML = filtered.map(r => `
+        <tr class="hover:bg-slate-50">
+          <td class="px-3 py-2.5 text-slate-500">${r.rowIndex}</td>
+          <td class="px-3 py-2.5">${getStatusBadgeHtml(r.regStatus)}</td>
+          <td class="px-3 py-2.5 font-bold text-purple-700">${r.groupName ? `${escapeHtml(r.groupName)}組` : '—'}</td>
+          <td class="px-3 py-2.5 font-bold text-slate-900">${escapeHtml(r.studentName)}</td>
+          <td class="px-3 py-2.5 text-slate-600">${escapeHtml(r.studentDob)}</td>
+          <td class="px-3 py-2.5 font-mono text-slate-600">${escapeHtml(r.studentId)}</td>
+          <td class="px-3 py-2.5 text-slate-700">${escapeHtml(r.schoolName)}</td>
+          <td class="px-3 py-2.5 text-slate-600">${escapeHtml(r.classDisplay)} ${escapeHtml(r.seatDisplay)}</td>
+          <td class="px-3 py-2.5 font-bold">${r.meal === '素' ? '素' : '葷'}</td>
+          <td class="px-3 py-2.5 text-slate-600">${escapeHtml(r.guardianName)}</td>
+          <td class="px-3 py-2.5 font-mono text-slate-700">${escapeHtml(r.phone)}</td>
+          <td class="px-3 py-2.5 space-x-1">
+            <button type="button" onclick="toggleSheetCellCheckin('${r.id}','d1')" class="px-2 py-0.5 rounded text-[11px] font-bold ${r.d1CheckedIn ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-500'}">12/25${r.d1CheckedIn ? '✓' : ''}</button>
+            <button type="button" onclick="toggleSheetCellCheckin('${r.id}','d2')" class="px-2 py-0.5 rounded text-[11px] font-bold ${r.d2CheckedIn ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-500'}">12/26${r.d2CheckedIn ? '✓' : ''}</button>
+          </td>
+          <td class="px-3 py-2.5"><button type="button" onclick="toggleSheetCellMeal('${r.id}','d1')" class="px-2 py-0.5 rounded text-[11px] font-bold ${r.d1MealPicked ? 'bg-orange-100 text-orange-800' : 'bg-slate-100 text-slate-500'}">${r.d1MealPicked ? '已領' : '未領'}</button></td>
+          <td class="px-3 py-2.5"><button type="button" onclick="toggleSheetCellMeal('${r.id}','d2')" class="px-2 py-0.5 rounded text-[11px] font-bold ${r.d2MealPicked ? 'bg-orange-100 text-orange-800' : 'bg-slate-100 text-slate-500'}">${r.d2MealPicked ? '已領' : '未領'}</button></td>
+          <td class="px-3 py-2.5 text-right space-x-1">
+            <button type="button" onclick="openEditStatusModal('${r.id}')" class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold">狀態</button>
+            <button type="button" onclick="openDataCorrectionModal('${r.id}','admin')" class="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold">修正</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function renderScheduleGroupsGrid() {
+      const grid = document.getElementById('schedule-groups-grid');
+      if (!grid) return;
+      const groups = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+      grid.innerHTML = groups.map(g => `
+        <div class="p-4 flex flex-wrap items-center justify-between gap-3">
+          <div class="font-extrabold text-slate-900">${g}組 課表圖檔</div>
+          <a href="${escapeHtml(getGroupScheduleImageUrl(g))}" target="_blank" rel="noopener noreferrer" class="text-xs font-bold text-purple-700 hover:underline">預覽目前課表 ↗</a>
+        </div>
+      `).join('');
+    }
+
+    function refreshAllActiveViews() {
+      if (appState.adminUnlocked) {
+        renderStaffDashboard();
+        renderMealsPanel();
+        if (appState.sheetUnlocked) renderSheetTable();
+        if (appState.scheduleUnlocked) renderScheduleGroupsGrid();
+      }
+      if (appState.teacherUnlocked) {
+        renderTeacherZone();
+      }
+    }
+
+    // =========================================================================
     // 14. 系統初始化啟動
     // =========================================================================
     function startAutoSyncTimer() {
