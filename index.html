@@ -3766,44 +3766,240 @@
       showToast('🗑️ 已清除自訂各組名單編號', 'info');
     };
 
-    function getGithubRawBaseFromFolderUrl(folderUrl) {
-      const m = String(folderUrl ?? '').trim().match(/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/tree\/([^\/]+)(?:\/(.*))?$/i);
-      if (!m) return '';
-      const [, owner, repo, branch, subPath = ''] = m;
-      return `https://raw.githubusercontent.com/${owner}/${repo}/${branch}${subPath ? '/' + subPath : ''}`;
-    }
+    window.triggerGroupRosterSheetUpload = function () {
+      document.getElementById('group-roster-sheet-input')?.click();
+    };
 
-    function getGroupScheduleImageUrl(grp) {
-      if (appState.groupSchedules[grp]) return appState.groupSchedules[grp];
-      const rawBase = getGithubRawBaseFromFolderUrl(appState.githubScheduleConfig.folderUrl) || 'https://raw.githubusercontent.com/Kasumi2026/usrsciencecamp202612/main/schedules';
-      const pattern = appState.githubScheduleConfig.pattern || '{group}.webp';
-      const fileName = pattern.replace(/\{group\}/g, grp);
-      return `${rawBase}/${encodeURIComponent(fileName)}`;
-    }
+    window.saveGithubScheduleFolderConfig = function () {
+      const folderInp = document.getElementById('github-schedule-folder-input');
+      const patternSel = document.getElementById('github-schedule-pattern-select');
+      const folderUrl = String(folderInp?.value || '').trim();
+      const pattern = String(patternSel?.value || DEFAULT_GITHUB_SCHEDULE_PATTERN).trim();
 
-    window.toggleSheetCellCheckin = async function (recordId, day) {
-      const rec = appState.records.find(r => r.id === recordId);
-      if (!rec) return;
-      const nowTime = getCurrentTimeHHMM();
-      if (day === 'd1') {
-        rec.d1CheckedIn = !rec.d1CheckedIn;
-        rec.d1CheckinTime = rec.d1CheckedIn ? nowTime : '';
-      } else {
-        rec.d2CheckedIn = !rec.d2CheckedIn;
-        rec.d2CheckinTime = rec.d2CheckedIn ? nowTime : '';
+      if (!folderUrl) {
+        showToast('⚠️ 請先輸入 GitHub 資料夾網址', 'warning');
+        return;
       }
-      const val = day === 'd1' ? rec.d1CheckedIn : rec.d2CheckedIn;
+
+      appState.githubScheduleConfig = {
+        folderUrl,
+        rawBaseUrl: getGithubRawBaseFromFolderUrl(folderUrl),
+        pattern
+      };
+      try {
+        localStorage.setItem('ntnu_usr_github_schedule_cfg', JSON.stringify(appState.githubScheduleConfig));
+      } catch (e) {}
+
+      const badge = document.getElementById('github-schedule-badge');
+      const clearBtn = document.getElementById('btn-clear-github-schedule');
+      if (badge) {
+        badge.textContent = '已綁定 GitHub 資料夾';
+        badge.className = 'text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800';
+      }
+      if (clearBtn) clearBtn.classList.remove('hidden');
+
+      renderScheduleGroupsGrid();
+      if (appState.teacherUnlocked) renderTeacherZone();
+      showToast('✅ 已套用 GitHub 課表資料夾設定並更新預覽', 'success');
+    };
+
+    window.clearGithubScheduleFolderConfig = function () {
+      appState.githubScheduleConfig = {
+        folderUrl: DEFAULT_GITHUB_SCHEDULE_FOLDER_URL,
+        rawBaseUrl: '',
+        pattern: DEFAULT_GITHUB_SCHEDULE_PATTERN
+      };
+      try {
+        localStorage.removeItem('ntnu_usr_github_schedule_cfg');
+      } catch (e) {}
+      const folderInp = document.getElementById('github-schedule-folder-input');
+      if (folderInp) folderInp.value = '';
+      const badge = document.getElementById('github-schedule-badge');
+      const clearBtn = document.getElementById('btn-clear-github-schedule');
+      if (badge) {
+        badge.textContent = '已恢復預設 GitHub 資料夾';
+        badge.className = 'text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700';
+      }
+      if (clearBtn) clearBtn.classList.add('hidden');
+      renderScheduleGroupsGrid();
+      showToast('🗑️ 已清除自訂 GitHub 課表設定', 'info');
+    };
+
+    window.saveGoogleSheetSourceConfig = function () {
+      const srcInp = document.getElementById('google-sheet-source-input');
+      const gidInp = document.getElementById('google-sheet-gid-input');
+      const rawSrc = String(srcInp?.value || '').trim();
+      let newId = rawSrc;
+      let newGid = String(gidInp?.value || '').trim() || DEFAULT_GOOGLE_SHEET_GID;
+
+      const idMatch = rawSrc.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+      if (idMatch) newId = idMatch[1];
+
+      const gidMatch = rawSrc.match(/[#&?]gid=(\d+)/);
+      if (gidMatch && !String(gidInp?.value || '').trim()) {
+        newGid = gidMatch[1];
+        if (gidInp) gidInp.value = newGid;
+      }
+
+      if (!newId) {
+        showToast('⚠️ 請輸入有效的 Google 試算表網址或 ID', 'warning');
+        return;
+      }
+
+      GOOGLE_SHEET_ID = newId;
+      GOOGLE_SHEET_GID = newGid;
+      try {
+        localStorage.setItem('ntnu_usr_sheet_id', GOOGLE_SHEET_ID);
+        localStorage.setItem('ntnu_usr_sheet_gid', GOOGLE_SHEET_GID);
+      } catch (e) {}
+
+      const info = document.getElementById('current-sheet-binding-info');
+      if (info) info.textContent = `目前試算表 ID：${GOOGLE_SHEET_ID} ｜ GID：${GOOGLE_SHEET_GID}`;
+
+      showToast('💾 已儲存試算表設定，正在重新讀取...', 'info');
+      syncFromGoogleSheet(false);
+    };
+
+    window.diagnoseGoogleSheetConnection = async function () {
+      showToast('🩺 正在診斷試算表連線權限...', 'info');
+      try {
+        const csvUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(GOOGLE_SHEET_ID)}/export?format=csv&gid=${encodeURIComponent(GOOGLE_SHEET_GID)}&_=${Date.now()}`;
+        const res = await fetch(csvUrl, { cache: 'no-store' });
+        if (res.ok) {
+          const text = await res.text();
+          if (text && !text.trim().startsWith('<!DOCTYPE html')) {
+            showToast('✅ CSV 公開讀取正常！試算表權限設定正確。', 'success');
+            return;
+          }
+        }
+        await fetchSheetViaJsonp(GOOGLE_SHEET_ID, GOOGLE_SHEET_GID);
+        showToast('✅ JSONP 讀取正常！系統可成功讀取試算表資料。', 'success');
+      } catch (e) {
+        showToast('❌ 無法讀取試算表，請確認共用權限設為「知道連結的任何人皆可檢視」', 'error');
+      }
+    };
+
+    window.loadFallbackDemoRecords = function () {
+      const demo = [
+        {
+          id: 'demo_1',
+          rowIndex: 2,
+          regStatus: '成功',
+          groupName: 'A',
+          customStudentNo: 'A-01',
+          studentName: '王曉明',
+          studentId: 'A123456789',
+          studentDob: '2015/05/12',
+          guardianName: '王大明',
+          guardianId: 'A123456780',
+          guardianDob: '1985/08/20',
+          phone: '0912345678',
+          schoolCode: '034629',
+          schoolName: '竹圍國小',
+          gradeLevel: '國小五年級',
+          classDisplay: '501',
+          seatDisplay: '1',
+          meal: '葷',
+          failReason: '',
+          d1CheckedIn: true,
+          d1CheckinTime: '08:15',
+          d1MealPicked: false,
+          d1MealTime: '',
+          d2CheckedIn: false,
+          d2CheckinTime: '',
+          d2MealPicked: false,
+          d2MealTime: ''
+        },
+        {
+          id: 'demo_2',
+          rowIndex: 3,
+          regStatus: '成功',
+          groupName: 'B',
+          customStudentNo: 'B-01',
+          studentName: '林小美',
+          studentId: 'F223456789',
+          studentDob: '2013/09/03',
+          guardianName: '林媽媽',
+          guardianId: 'F223456780',
+          guardianDob: '1983/03/11',
+          phone: '0922334455',
+          schoolCode: '034510',
+          schoolName: '竹圍國中',
+          gradeLevel: '國中一年級',
+          classDisplay: '701',
+          seatDisplay: '5',
+          meal: '素',
+          failReason: '',
+          d1CheckedIn: false,
+          d1CheckinTime: '',
+          d1MealPicked: false,
+          d1MealTime: '',
+          d2CheckedIn: false,
+          d2CheckinTime: '',
+          d2MealPicked: false,
+          d2MealTime: ''
+        }
+      ];
+      appState.records = demo;
+      populateSchoolDropdowns();
       refreshAllActiveViews();
-      await pushUpdateToAppsScript({
-        action: 'checkin',
-        rowIndex: rec.rowIndex,
-        studentName: rec.studentName,
-        schoolName: rec.schoolName,
-        day,
-        checkedIn: val,
-        statusText: val ? `已報到 (${nowTime})` : '',
-        time: val ? nowTime : ''
-      });
+      updateSyncBadge('ok', `已載入 ${demo.length} 筆測試資料`);
+      showToast('🧪 已載入測試資料，您可先體驗報到、領餐與查詢功能', 'success');
+    };
+
+    window.saveAppsScriptUrl = function () {
+      const inp = document.getElementById('apps-script-url-input');
+      const url = String(inp?.value || '').trim();
+      if (!url || !url.startsWith('https://')) {
+        showToast('⚠️ 請輸入有效的 Apps Script /exec 網址（需以 https:// 開頭）', 'warning');
+        return;
+      }
+      appState.appsScriptUrl = url;
+      try {
+        localStorage.setItem('ntnu_usr_apps_script_url', url);
+      } catch (e) {}
+      showToast('✅ 已儲存 Apps Script 雙向寫回網址', 'success');
+    };
+
+    window.resetDefaultAppsScriptUrl = function () {
+      appState.appsScriptUrl = DEFAULT_APPS_SCRIPT_URL;
+      const inp = document.getElementById('apps-script-url-input');
+      if (inp) inp.value = DEFAULT_APPS_SCRIPT_URL;
+      try {
+        localStorage.removeItem('ntnu_usr_apps_script_url');
+      } catch (e) {}
+      showToast('↺ 已恢復內建預設 Apps Script 網址', 'info');
+    };
+
+    window.testAppsScriptConnection = async function () {
+      showToast('🧪 正在測試 Apps Script 雙向連線...', 'info');
+      const ok = await pushUpdateToAppsScript({ action: 'ping' });
+      if (ok) {
+        showToast('✅ 雙向連線測試成功！', 'success');
+      } else {
+        showToast('❌ 連線失敗，請確認 Apps Script 部署權限設為「所有人」', 'error');
+      }
+    };
+
+    window.copyAppsScriptCode = function () {
+      const codeBox = document.getElementById('apps-script-code-box');
+      if (!codeBox || !codeBox.textContent) {
+        showToast('⚠️ 尚未載入程式碼，請先展開設定', 'warning');
+        return;
+      }
+      const ta = document.createElement('textarea');
+      ta.value = codeBox.textContent;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+        showToast('📋 已複製 Code.gs 程式碼到剪貼簿', 'success');
+      } catch (e) {
+        showToast('⚠️ 複製失敗，請手動選取複製', 'warning');
+      }
+      ta.remove();
     };
 
     window.toggleSheetCellMeal = async function (recordId, day) {
