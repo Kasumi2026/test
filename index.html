@@ -5215,10 +5215,208 @@
       syncFromGoogleSheet(false);
     };
 
+    // =========================================================================
+    // 10. Google Apps Script 完整雙向寫回程式碼（Code.gs）與一鍵複製功能
+    // =========================================================================
+    const APPS_SCRIPT_CODE_TEMPLATE = `/**
+ * 臺師大USR國中小自然科學實驗營｜Google Sheet 雙向寫回程式 (Code.gs)
+ * 對應功能：自助報到、服務台點名、領餐核銷、報名狀態調整、基本資料修正、連線測試
+ *
+ * 部署方式：
+ * 1. 開啟綁定的 Google 試算表 → 點選上方選單「擴充功能」→「Apps Script」
+ * 2. 將本段程式碼完整貼上取代原有內容，按下 Ctrl+S 儲存
+ * 3. 點選右上角「部署」→「新增部署作業」→ 類型選「網頁應用程式」
+ *    - 執行身分：我
+ *    - 誰可以存取：所有人
+ * 4. 複製產生的 /exec 網址，貼回系統後台「連線與寫回設定」即可
+ */
+function doPost(e) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var payload = JSON.parse(e.postData.contents || '{}');
+    var action = payload.action || '';
+
+    if (action === 'ping') {
+      return jsonResponse({ ok: true, message: 'Apps Script 雙向連線正常' });
+    }
+
+    var sheetId = payload.sheetId || '';
+    var gid = String(payload.gid || '');
+    var ss = sheetId ? SpreadsheetApp.openById(sheetId) : SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = getSheetByGid(ss, gid) || ss.getSheets()[0];
+
+    var rowNumber = parseInt(payload.rowNumber, 10);
+    if (!rowNumber || rowNumber < 2) {
+      return jsonResponse({ ok: false, message: '無效的資料列號 (rowNumber)' });
+    }
+
+    var lastCol = Math.max(sheet.getLastColumn(), 1);
+    var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+      return String(h || '').trim();
+    });
+
+    function findOrCreateCol(patterns, defaultTitle) {
+      for (var i = 0; i < headers.length; i++) {
+        var h = headers[i];
+        if (!h) continue;
+        for (var j = 0; j < patterns.length; j++) {
+          if (patterns[j].test(h)) return i + 1;
+        }
+      }
+      var newCol = headers.length + 1;
+      sheet.getRange(1, newCol).setValue(defaultTitle);
+      headers.push(defaultTitle);
+      return newCol;
+    }
+
+    function findCol(patterns, excludePatterns) {
+      for (var i = 0; i < headers.length; i++) {
+        var h = headers[i];
+        if (!h) continue;
+        var excluded = false;
+        if (excludePatterns) {
+          for (var k = 0; k < excludePatterns.length; k++) {
+            if (excludePatterns[k].test(h)) { excluded = true; break; }
+          }
+        }
+        if (excluded) continue;
+        for (var j = 0; j < patterns.length; j++) {
+          if (patterns[j].test(h)) return i + 1;
+        }
+      }
+      return -1;
+    }
+
+    if (action === 'updateCheckin') {
+      var isD1 = payload.day === 'd1';
+      var ciCol = isD1
+        ? findOrCreateCol([/(12\\/25|第一天|D1).*報到/i], '12/25 報到')
+        : findOrCreateCol([/(12\\/26|第二天|D2).*報到/i], '12/26 報到');
+      var timeCol = isD1
+        ? findOrCreateCol([/(12\\/25|第一天|D1).*報到時間/i], '12/25 報到時間')
+        : findOrCreateCol([/(12\\/26|第二天|D2).*報到時間/i], '12/26 報到時間');
+
+      sheet.getRange(rowNumber, ciCol).setValue(payload.checkedIn ? '已報到' : '');
+      sheet.getRange(rowNumber, timeCol).setValue(payload.checkedIn ? (payload.time || '') : '');
+      return jsonResponse({ ok: true, action: action, rowNumber: rowNumber });
+    }
+
+    if (action === 'updateMeal') {
+      var isMealD1 = payload.day === 'd1';
+      var mealCol = isMealD1
+        ? findOrCreateCol([/(12\\/25|第一天|D1).*領餐/i], '12/25 領餐')
+        : findOrCreateCol([/(12\\/26|第二天|D2).*領餐/i], '12/26 領餐');
+
+      sheet.getRange(rowNumber, mealCol).setValue(payload.mealPicked ? '已領餐' : '');
+      return jsonResponse({ ok: true, action: action, rowNumber: rowNumber });
+    }
+
+    if (action === 'updateStatus') {
+      var statusCol = findOrCreateCol([/報名狀態/, /錄取/, /審核結果/, /狀態/], '報名狀態');
+      var reasonCol = findOrCreateCol([/失敗原因/, /備註/, /原因/, /說明/], '備註/原因');
+      sheet.getRange(rowNumber, statusCol).setValue(payload.regStatus || '');
+      if (payload.failReason !== undefined) {
+        sheet.getRange(rowNumber, reasonCol).setValue(payload.failReason || '');
+      }
+      return jsonResponse({ ok: true, action: action, rowNumber: rowNumber });
+    }
+
+    if (action === 'updateProfile' && payload.data) {
+      var d = payload.data;
+      var colMap = [
+        { val: d.studentName, col: findCol([/學生姓名/, /學員姓名/, /^姓名$/], [/家長/, /監護/]) },
+        { val: d.studentId, col: findCol([/學生身分證/, /學生身份證/, /身分證/, /身份證/], [/家長/, /監護/]) },
+        { val: d.studentDob, col: findCol([/學生生日/, /出生年月日/, /生日/], [/家長/, /監護/]) },
+        { val: d.guardianName, col: findCol([/監護人姓名/, /家長姓名/, /監護人/, /家長/], [/生日/, /身分/, /身份/, /手機/, /電話/]) },
+        { val: d.guardianId, col: findCol([/監護人身分證/, /監護人身份證/, /家長身分證/, /家長身份證/]) },
+        { val: d.guardianDob, col: findCol([/監護人生日/, /家長生日/]) },
+        { val: d.phone, col: findCol([/手機/, /聯絡電話/, /連絡電話/, /電話/]) },
+        { val: d.meal, col: findCol([/學生用餐/, /餐別/, /餐食/, /午餐/, /餐飲/, /葷素/, /素食/], [/領餐/]) }
+      ];
+      colMap.forEach(function (item) {
+        if (item.col > 0 && item.val !== undefined) {
+          sheet.getRange(rowNumber, item.col).setValue(item.val);
+        }
+      });
+
+      var scCol = findCol([/就讀學校/, /學校/], [/代碼/]);
+      var grCol = findCol([/年級/]);
+      var clCol = findCol([/班級/], [/學校/]);
+      var stCol = findCol([/座號/]);
+      if (scCol > 0) {
+        if (grCol > 0 || clCol > 0 || stCol > 0) {
+          sheet.getRange(rowNumber, scCol).setValue(d.schoolName || '');
+          if (grCol > 0) sheet.getRange(rowNumber, grCol).setValue(d.gradeLevel || '');
+          if (clCol > 0) sheet.getRange(rowNumber, clCol).setValue(d.classDisplay || '');
+          if (stCol > 0) sheet.getRange(rowNumber, stCol).setValue(d.seatDisplay || '');
+        } else {
+          var combined = [d.schoolName, d.gradeLevel, d.classDisplay, d.seatDisplay ? d.seatDisplay + '號' : '']
+            .filter(Boolean).join('/');
+          sheet.getRange(rowNumber, scCol).setValue(combined);
+        }
+      }
+      return jsonResponse({ ok: true, action: action, rowNumber: rowNumber });
+    }
+
+    return jsonResponse({ ok: false, message: '未知的 action: ' + action });
+  } catch (err) {
+    return jsonResponse({ ok: false, message: String(err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getSheetByGid(ss, gid) {
+  if (!gid) return null;
+  var sheets = ss.getSheets();
+  for (var i = 0; i < sheets.length; i++) {
+    if (String(sheets[i].getSheetId()) === gid) return sheets[i];
+  }
+  return null;
+}
+
+function jsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}`;
+
+    window.copyAppsScriptCode = function () {
+      const codeBox = document.getElementById('apps-script-code-box');
+      const text = codeBox ? codeBox.textContent : APPS_SCRIPT_CODE_TEMPLATE;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => {
+          showToast('📋 已複製完整 Code.gs 程式碼！', 'success');
+        }).catch(() => fallbackCopyText(text));
+      } else {
+        fallbackCopyText(text);
+      }
+    };
+
+    function fallbackCopyText(text) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+        showToast('📋 已複製完整 Code.gs 程式碼！', 'success');
+      } catch (e) {
+        showToast('⚠️ 複製失敗，請手動選取程式碼框內容複製', 'warning');
+      }
+      document.body.removeChild(ta);
+    }
+
     // 初始化
     document.addEventListener('DOMContentLoaded', () => {
       const urlInp = document.getElementById('apps-script-url-input');
       if (urlInp) urlInp.value = DEFAULT_APPS_SCRIPT_URL;
+
+      const codeBox = document.getElementById('apps-script-code-box');
+      if (codeBox) codeBox.textContent = APPS_SCRIPT_CODE_TEMPLATE;
 
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get('tab');
